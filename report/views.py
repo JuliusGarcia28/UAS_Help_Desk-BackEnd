@@ -1,215 +1,150 @@
-from django.db.models import Count, Avg
+from django.db.models import Avg, Count, Q
 from django.db.models.functions import TruncMonth
-
-from rest_framework.views import APIView, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
-from ticket.models import Ticket
-from asset.models import Asset
-from user.models import User, Department
 from ai_support.models import SupportSessionAI
+from asset.models import Asset
+from ticket.models import Ticket, STATUS_CHOICES
+from user.models import User, Department
+from user.permissions import IsAdmin
 
-from user.permissions import IsAdmin, IsTechnician, IsClient
+STATUS_LABELS = dict(STATUS_CHOICES)
 
-class DashboardReportView(APIView):
 
+class AdminReportView(APIView):
     permission_classes = [IsAuthenticated, IsAdmin]
 
+
+class DashboardReportView(AdminReportView):
+
     def get(self, request):
+
+        # Una sola consulta para todos los contadores de tickets
+        tickets = Ticket.objects.aggregate(
+            total_tickets=Count("id"),
+            open_tickets=Count("id", filter=Q(status=1)),
+            in_progress=Count("id", filter=Q(status=2)),
+            resolved=Count("id", filter=Q(status=3)),
+        )
 
         data = {
-
-            "total_tickets":
-                Ticket.objects.count(),
-
-            "open_tickets":
-                Ticket.objects.filter(
-                    status=1
-                ).count(),
-
-            "in_progress":
-                Ticket.objects.filter(
-                    status=2
-                ).count(),
-
-            "resolved":
-                Ticket.objects.filter(
-                    status=3
-                ).count(),
-
-            "total_assets":
-                Asset.objects.count(),
-
-            "total_users":
-                User.objects.count(),
-
-            "total_departments":
-                Department.objects.count(),
-
-            "ai_sessions":
-                SupportSessionAI.objects.count()
+            **tickets,
+            "total_assets": Asset.objects.count(),
+            "total_users": User.objects.count(),
+            "total_departments": Department.objects.count(),
+            "ai_sessions": SupportSessionAI.objects.count(),
         }
 
         return Response(data)
-    
-class TicketsByStatusReport(APIView):
 
-    permission_classes = [
-        IsAuthenticated,
-        IsAdmin
-    ]
 
-    def get(self, request):
-
-        data = Ticket.objects.values(
-            "status"
-        ).annotate(
-            total=Count("id")
-        )
-
-        labels = {
-            1: "Abierto",
-            2: "En proceso",
-            3: "Resuelto"
-        }
-
-        result = []
-
-        for item in data:
-
-            result.append({
-                "status":
-                    labels[item["status"]],
-                "total":
-                    item["total"]
-            })
-
-        return Response(result)
-    
-class TicketsByCategoryReport(APIView):
-
-    permission_classes = [
-        IsAuthenticated,
-        IsAdmin
-    ]
-
-    def get(self, request):
-
-        data = Ticket.objects.values(
-            "category"
-        ).annotate(
-            total=Count("id")
-        )
-
-        return Response(data)
-
-class TicketsByPriorityReport(APIView):
-
-    permission_classes = [
-        IsAuthenticated,
-        IsAdmin
-    ]
-
-    def get(self, request):
-
-        data = Ticket.objects.values(
-            "priority"
-        ).annotate(
-            total=Count("id")
-        )
-
-        return Response(data)
-    
-class TicketsByTechnicianReport(APIView):
-
-    permission_classes = [
-        IsAuthenticated,
-        IsAdmin
-    ]
+class TicketsByStatusReport(AdminReportView):
 
     def get(self, request):
 
         data = (
             Ticket.objects
-            .filter(
-                technician__isnull=False
-            )
+            .values("status")
+            .annotate(total=Count("id"))
+            .order_by("status")
+        )
+
+        result = [
+            {
+                "status": STATUS_LABELS.get(item["status"], str(item["status"])),
+                "total": item["total"],
+            }
+            for item in data
+        ]
+
+        return Response(result)
+
+
+class TicketsByCategoryReport(AdminReportView):
+
+    def get(self, request):
+
+        data = (
+            Ticket.objects
+            .values("category")
+            .annotate(total=Count("id"))
+            .order_by("-total")
+        )
+
+        return Response(list(data))
+
+
+class TicketsByPriorityReport(AdminReportView):
+
+    def get(self, request):
+
+        data = (
+            Ticket.objects
+            .values("priority")
+            .annotate(total=Count("id"))
+            .order_by("priority")
+        )
+
+        return Response(list(data))
+
+
+class TicketsByTechnicianReport(AdminReportView):
+
+    def get(self, request):
+
+        data = (
+            Ticket.objects
+            .filter(technician__isnull=False)
             .values(
+                "technician",
                 "technician__first_name",
                 "technician__last_name"
             )
-            .annotate(
-                total=Count("id")
-            )
+            .annotate(total=Count("id"))
             .order_by("-total")
         )
 
-        return Response(data)
-    
-class TicketsByDepartmentReport(APIView):
+        return Response(list(data))
 
-    permission_classes = [
-        IsAuthenticated,
-        IsAdmin
-    ]
+
+class TicketsByDepartmentReport(AdminReportView):
 
     def get(self, request):
 
         data = (
             Ticket.objects
-            .values(
-                "cliente__department__name"
-            )
-            .annotate(
-                total=Count("id")
-            )
+            .values("cliente__department__name")
+            .annotate(total=Count("id"))
             .order_by("-total")
         )
 
-        return Response(data)
-    
-class TicketsByMonthReport(APIView):
+        return Response(list(data))
 
-    permission_classes = [
-        IsAuthenticated,
-        IsAdmin
-    ]
+
+class TicketsByMonthReport(AdminReportView):
 
     def get(self, request):
 
         data = (
             Ticket.objects
-            .annotate(
-                month=TruncMonth(
-                    "created_at"
-                )
-            )
-            .values(
-                "month"
-            )
-            .annotate(
-                total=Count("id")
-            )
+            .annotate(month=TruncMonth("created_at"))
+            .values("month")
+            .annotate(total=Count("id"))
             .order_by("month")
         )
 
-        return Response(data)
-    
-class AverageResolutionTimeReport(APIView):
+        return Response(list(data))
 
-    permission_classes = [
-        IsAuthenticated,
-        IsAdmin
-    ]
+
+class AverageResolutionTimeReport(AdminReportView):
 
     def get(self, request):
 
-        avg = Ticket.objects.aggregate(
-            avg=Avg(
-                "resolution_time"
-            )
-        )
+        avg = Ticket.objects.filter(
+            status=3,
+            resolution_time__isnull=False
+        ).aggregate(avg=Avg("resolution_time"))
 
         return Response(avg)
-    

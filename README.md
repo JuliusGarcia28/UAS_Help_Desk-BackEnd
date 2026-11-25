@@ -431,18 +431,15 @@ Crear un archivo `.env` a partir del archivo de ejemplo:
 cp .env.example .env
 ```
 
-Ejemplo de configuración:
+Las variables disponibles están documentadas en `.env.example`
+(base de datos, CORS, HTTPS, límites de peticiones, Brevo, Gemini y agente).
+
+En producción se recomienda activar:
 
 ```env
 DEBUG=False
-
-SECRET_KEY=your-secret-key
-
-DATABASE_URL=your-database-url
-
-GEMINI_API_KEY=your-gemini-api-key
-
-ALLOWED_HOSTS=localhost,127.0.0.1
+SECURE_SSL_REDIRECT=True
+SECURE_HSTS_SECONDS=31536000
 ```
 
 ---
@@ -495,6 +492,16 @@ Ejecutar migraciones:
 
 ```bash
 python manage.py migrate
+```
+
+Ejecutar pruebas (usa SQLite, no requiere Supabase):
+
+```bash
+# Linux / macOS
+USE_SQLITE=True python manage.py test
+
+# Windows (PowerShell)
+$env:USE_SQLITE="True"; python manage.py test
 ```
 
 Iniciar servidor:

@@ -6,6 +6,9 @@ import requests
 
 BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
 
+# Remitente configurable mediante DEFAULT_FROM_EMAIL / EMAIL_SENDER_NAME
+DEFAULT_SENDER_EMAIL = "julianjaviergarciaalvarez@gmail.com"
+
 
 def _send_brevo_email(
     recipient_email,
@@ -19,7 +22,7 @@ def _send_brevo_email(
     """
 
     if not settings.BREVO_API_KEY:
-        raise Exception(
+        raise RuntimeError(
             "BREVO_API_KEY no está configurada."
         )
 
@@ -31,8 +34,8 @@ def _send_brevo_email(
 
     data = {
         "sender": {
-            "name": "HelpDesk",
-            "email": "julianjaviergarciaalvarez@gmail.com",
+            "name": settings.EMAIL_SENDER_NAME,
+            "email": settings.DEFAULT_FROM_EMAIL or DEFAULT_SENDER_EMAIL,
         },
         "to": [
             {

@@ -1,10 +1,17 @@
-from rest_framework import serializers
-from django.contrib.auth import authenticate
-from .models import AuditLog, User, Department
+import logging
 
-from .email_service import send_activation_email
 from django.conf import settings
+from django.contrib.auth import authenticate
+from django.db import transaction
+from rest_framework import serializers
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+
+from .authentication import is_user_enabled
+from .email_service import send_activation_email
+from .models import AuditLog, User, Department
 from .utils import token_generator
+
+logger = logging.getLogger(__name__)
 
 
 class DepartmentSerializer(serializers.ModelSerializer):
@@ -13,41 +20,39 @@ class DepartmentSerializer(serializers.ModelSerializer):
         required=False,
         allow_null=True
     )
-    
+
     class Meta:
         model = Department
         fields = ["id", "name", "description", "status", "parent"]
-        
+
     def validate_parent(self, value):
 
-      if not self.instance:
+        if not self.instance or value is None:
+            return value
+
+        # Recorre la cadena de padres buscando un ciclo
+        parent = value
+        visited = set()
+
+        while parent and parent.pk not in visited:
+
+            if parent.pk == self.instance.pk:
+                raise serializers.ValidationError(
+                    "Dependencia circular detectada"
+                    if parent is not value
+                    else "Un departamento no puede depender de sí mismo"
+                )
+
+            visited.add(parent.pk)
+            parent = parent.parent
+
         return value
-
-      if value == self.instance:
-
-        raise serializers.ValidationError(
-            "Un departamento no puede depender de sí mismo"
-        )
-
-      parent = value
-
-      while parent:
-
-        if parent == self.instance:
-
-            raise serializers.ValidationError(
-                "Dependencia circular detectada"
-            )
-
-        parent = parent.parent
-
-      return value
 
 
 class UserSerializer(serializers.ModelSerializer):
     # Mostrar Objeto completo
     department = DepartmentSerializer(read_only=True)
-    
+
     department_id = serializers.PrimaryKeyRelatedField(
         queryset=Department.objects.all(),
         source='department',
@@ -77,82 +82,78 @@ class UserSerializer(serializers.ModelSerializer):
             "email": {"required": True}
         }
 
-    def create(self, validated_data):
-
-      validated_data.pop("password", None)
-
-      user = User(**validated_data)
-
-      user.status = 0
-      user.email_verified = False
-
-      user.set_unusable_password()
-
-      user.save()
-
-      token = token_generator.make_token(user)
-
-      activation_url = (
-        f"{settings.FRONTEND_URL}/activate-account"
-        f"?uid={user.id}&token={token}"
-      )
-      
-      try:
-        send_activation_email(
-          user=user,
-          activation_url=activation_url
-        )
-      except Exception as e:
-       print("====================================")
-       print("ERROR ENVIANDO CORREO")
-       print("TIPO:", type(e).__name__)
-       print("ERROR:", str(e))
-       print("====================================")
-
-       user.delete()
-
-       raise serializers.ValidationError(
-        "Error al enviar el correo de activación"
-       )
-      
-      AuditLog.objects.create(
-        user=user,
-        action="create",
-        description="Usuario creado"
-      )
-
-      return user
-    
-    def update(self, instance, validated_data):
-
-      request = self.context.get("request")
-
-      if request:
-
-        if (
-            request.user.role != "admin"
-            and "role" in validated_data
-        ):
-            validated_data.pop("role")
-
-      return super().update(
-        instance,
-        validated_data
-      )
-    
     def validate_email(self, value):
+
+        value = value.strip().lower()
 
         qs = User.objects.filter(email__iexact=value)
 
         if self.instance:
-          qs = qs.exclude(pk=self.instance.pk)
+            qs = qs.exclude(pk=self.instance.pk)
 
         if qs.exists():
-          raise serializers.ValidationError(
-            "Ya existe un usuario con este correo"
-          )
-          
+            raise serializers.ValidationError(
+                "Ya existe un usuario con este correo"
+            )
+
         return value
+
+    def create(self, validated_data):
+
+        validated_data.pop("password", None)
+
+        request = self.context.get("request")
+
+        with transaction.atomic():
+
+            user = User(**validated_data)
+            user.status = 0
+            user.email_verified = False
+            user.set_unusable_password()
+            user.save()
+
+            token = token_generator.make_token(user)
+
+            activation_url = (
+                f"{settings.FRONTEND_URL}/activate-account"
+                f"?uid={user.id}&token={token}"
+            )
+
+            try:
+                send_activation_email(
+                    user=user,
+                    activation_url=activation_url
+                )
+            except Exception:
+                logger.exception(
+                    "Error enviando correo de activación a %s",
+                    user.email
+                )
+                # La transacción revierte la creación del usuario
+                raise serializers.ValidationError(
+                    "Error al enviar el correo de activación"
+                )
+
+            AuditLog.objects.create(
+                user=request.user if request else user,
+                action="create",
+                description=f"Usuario creado: {user.email}"
+            )
+
+        return user
+
+    def update(self, instance, validated_data):
+
+        request = self.context.get("request")
+
+        if (
+            request
+            and request.user.role != "admin"
+            and "role" in validated_data
+        ):
+            validated_data.pop("role")
+
+        return super().update(instance, validated_data)
 
 
 class LoginSerializer(serializers.Serializer):
@@ -161,63 +162,56 @@ class LoginSerializer(serializers.Serializer):
 
     def validate(self, data):
 
-      email = data.get("email", "").strip().lower()
+        email = data.get("email", "").strip().lower()
+        password = data.get("password")
 
-      password = data.get("password")
+        user = User.objects.filter(email__iexact=email).first()
 
-      try:
+        if user:
+            user = authenticate(
+                username=user.username,
+                password=password
+            )
 
-        user = User.objects.get(
-            email__iexact=email
-        )
+        if not user:
+            raise serializers.ValidationError(
+                "Credenciales inválidas"
+            )
 
-      except User.DoesNotExist:
+        if not user.email_verified:
+            raise serializers.ValidationError(
+                "Debes activar tu cuenta"
+            )
 
-        raise serializers.ValidationError(
-            "Credenciales inválidas"
-        )
+        if user.status != 1:
+            raise serializers.ValidationError(
+                "Usuario inactivo"
+            )
 
-      user = authenticate(
-        username=user.username,
-        password=password
-      )
+        data["user"] = user
 
-      if not user:
+        return data
 
-        raise serializers.ValidationError(
-            "Credenciales inválidas"
-        )
 
-      if not user.email_verified:
+class ActiveUserTokenObtainPairSerializer(TokenObtainPairSerializer):
+    """
+    Serializer del endpoint /token: aplica las mismas reglas que el login
+    (correo verificado y usuario activo).
+    """
 
-        raise serializers.ValidationError(
-            "Debes activar tu cuenta"
-        )
+    def validate(self, attrs):
+        data = super().validate(attrs)
 
-      if user.status != 1:
+        if not is_user_enabled(self.user):
+            raise serializers.ValidationError(
+                "Usuario inactivo"
+            )
 
-        raise serializers.ValidationError(
-            "Usuario inactivo"
-        )
+        return data
 
-      data["user"] = user
-      
-      AuditLog.objects.create(
-        user=user,
-        action="login",
-        description="Inicio de sesión"
-      )
 
-      return data
-      
 class RequestPasswordResetSerializer(serializers.Serializer):
     email = serializers.EmailField()
-
-
-class ResetPasswordSerializer(serializers.Serializer):
-    uid = serializers.UUIDField()
-    token = serializers.CharField()
-    password = serializers.CharField(write_only=True)
 
 
 class ChangePasswordSerializer(serializers.Serializer):

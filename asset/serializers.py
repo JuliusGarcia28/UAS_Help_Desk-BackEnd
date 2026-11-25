@@ -1,7 +1,9 @@
 from rest_framework import serializers
+
 from .models import Asset
 from user.serializers import UserSerializer
 from user.models import User
+
 
 class AssetSerializer(serializers.ModelSerializer):
     responsible = UserSerializer(read_only=True)

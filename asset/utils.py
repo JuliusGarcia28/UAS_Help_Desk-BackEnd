@@ -1,13 +1,13 @@
 from .models import AssetHistory
 
-# Guardar snapshot del asset para el historico    
-from asset.models import AssetHistory
 
-
+# Guardar snapshot del asset para el histórico
 def create_asset_snapshot(asset, reason="update"):
-    user = asset.responsible
 
-    AssetHistory.objects.create(
+    user = asset.responsible
+    department = user.department if user else None
+
+    return AssetHistory.objects.create(
         asset_id=asset.id,
 
         hostname=asset.hostname,
@@ -26,8 +26,8 @@ def create_asset_snapshot(asset, reason="update"):
         user_email=user.email if user else None,
         user_id=user.id if user else None,
 
-        department_name=user.department.name if user and user.department else None,
-        department_id=user.department.id if user and user.department else None,
+        department_name=department.name if department else None,
+        department_id=department.id if department else None,
 
         change_reason=reason
     )

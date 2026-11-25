@@ -1,61 +1,47 @@
 from pathlib import Path
 import os
+import sys
 from dotenv import load_dotenv
 from datetime import timedelta
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
 
 # =========================
 # ENV
 # =========================
 load_dotenv(BASE_DIR / ".env")
 
+
+def env_bool(name, default=False):
+    return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes")
+
+
+def env_list(name, default=""):
+    return [
+        item.strip()
+        for item in os.getenv(name, default).split(",")
+        if item.strip()
+    ]
+
+
 SECRET_KEY = os.getenv("SECRET_KEY")
 
 if not SECRET_KEY:
     raise RuntimeError("SECRET_KEY no está configurada")
 
-DEBUG = os.getenv("DEBUG", "False") == "True"
+DEBUG = env_bool("DEBUG")
 
-ALLOWED_HOSTS = os.getenv(
-    "ALLOWED_HOSTS",
-    "localhost,127.0.0.1"
-).split(",")
+ALLOWED_HOSTS = env_list("ALLOWED_HOSTS", "localhost,127.0.0.1")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", 30))
 
-FRONTEND_URL = os.getenv("FRONTEND_URL")
+FRONTEND_URL = (os.getenv("FRONTEND_URL") or "").rstrip("/")
 
-#==========================
-# ALLOWED HOSTS AND CORS
-#==========================
-ALLOWED_HOSTS = os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
+AGENT_API_KEY = os.getenv("AGENT_API_KEY")
 
-CORS_ALLOWED_ORIGINS = [
-    "https://uas-help-desk.netlify.app",
-    "http://localhost:4200",
-]
-
-CORS_ALLOW_CREDENTIALS = True
-
-CORS_ALLOW_METHODS = [
-    "DELETE",
-    "GET",
-    "OPTIONS",
-    "PATCH",
-    "POST",
-    "PUT",
-]
-
-CORS_ALLOW_HEADERS = [
-    "accept",
-    "accept-encoding",
-    "authorization",
-    "content-type",
-    "origin",
-    "x-csrftoken",
-    "x-requested-with",
-]
 
 # =========================
 # APPS
@@ -79,6 +65,7 @@ INSTALLED_APPS = [
     'ai_support',
     'report',
 ]
+
 
 # =========================
 # MIDDLEWARE
@@ -115,22 +102,38 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'config.wsgi.application'
 
+
 # =========================
 # DATABASE (SUPABASE)
 # =========================
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': os.getenv("DB_NAME"),
-        'USER': os.getenv("DB_USER"),
-        'PASSWORD': os.getenv("DB_PASSWORD"),
-        'HOST': os.getenv("DB_HOST"),
-        'PORT': os.getenv("DB_PORT", "5432"),
-        'OPTIONS': {
-            'sslmode': 'require',
-        },
+if env_bool("USE_SQLITE"):
+    # Solo para desarrollo local / pruebas sin conexión a Supabase
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': BASE_DIR / 'db.sqlite3',
+        }
     }
-}
+else:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': os.getenv("DB_NAME"),
+            'USER': os.getenv("DB_USER"),
+            'PASSWORD': os.getenv("DB_PASSWORD"),
+            'HOST': os.getenv("DB_HOST"),
+            'PORT': os.getenv("DB_PORT", "5432"),
+            # Reutiliza conexiones entre peticiones: evita abrir una
+            # conexión SSL nueva hacia Supabase en cada request.
+            'CONN_MAX_AGE': int(os.getenv("DB_CONN_MAX_AGE", 60)),
+            'CONN_HEALTH_CHECKS': True,
+            'OPTIONS': {
+                'sslmode': 'require',
+                'connect_timeout': 10,
+            },
+        }
+    }
+
 
 # =========================
 # AUTH
@@ -144,19 +147,30 @@ AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
 ]
 
+# Los enlaces de activación / recuperación expiran en 24 horas
+PASSWORD_RESET_TIMEOUT = int(os.getenv("PASSWORD_RESET_TIMEOUT", 60 * 60 * 24))
+
+
 # =========================
 # DRF + JWT
 # =========================
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'user.authentication.ActiveUserJWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
-        'rest_framework.permissions.IsAuthenticated',    
+        'rest_framework.permissions.IsAuthenticated',
     ),
     'DEFAULT_RENDERER_CLASSES': (
         'rest_framework.renderers.JSONRenderer',
     ),
+    # Límites de peticiones para endpoints sensibles
+    # (login, recuperación de contraseña, chat con IA)
+    'DEFAULT_THROTTLE_RATES': {
+        'auth': os.getenv("THROTTLE_AUTH", "10/min"),
+        'password': os.getenv("THROTTLE_PASSWORD", "5/min"),
+        'ai_chat': os.getenv("THROTTLE_AI_CHAT", "20/min"),
+    },
 }
 
 SIMPLE_JWT = {
@@ -164,18 +178,18 @@ SIMPLE_JWT = {
     'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
     'ROTATE_REFRESH_TOKENS': True,
     'BLACKLIST_AFTER_ROTATION': True,
-    "AUTH_HEADER_TYPES": ("Bearer",),
+    'AUTH_HEADER_TYPES': ("Bearer",),
     'UPDATE_LAST_LOGIN': False,
+    'TOKEN_OBTAIN_SERIALIZER': 'user.serializers.ActiveUserTokenObtainPairSerializer',
 }
 
-# COOKIES CONFIG para produccion
+# Cookie del refresh token
 REFRESH_COOKIE_NAME = "refresh_token"
-
+REFRESH_COOKIE_PATH = "/auth/"
 REFRESH_COOKIE_SECURE = not DEBUG
 REFRESH_COOKIE_HTTPONLY = True
 REFRESH_COOKIE_SAMESITE = "None" if not DEBUG else "Lax"
-SameSite=None
-Secure=True
+
 
 # =========================
 # CORS
@@ -197,55 +211,43 @@ CORS_ALLOW_HEADERS = [
     "x-requested-with",
 ]
 
-CORS_ALLOWED_ORIGINS = [
-    FRONTEND_URL,
-] if FRONTEND_URL else []
+# FRONTEND_URL + orígenes adicionales separados por comas en CORS_ALLOWED_ORIGINS
+CORS_ALLOWED_ORIGINS = list(dict.fromkeys(
+    origin.rstrip("/")
+    for origin in [FRONTEND_URL, *env_list("CORS_ALLOWED_ORIGINS")]
+    if origin
+))
 
-#==========================
+CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS")
+
+
+# =========================
 # SECURITY
-#==========================
-
-SESSION_COOKIE_SECURE = True
-CSRF_COOKIE_SECURE = True
-
-#SESSION_COOKIE_SECURE = not DEBUG
-#CSRF_COOKIE_SECURE = not DEBUG
-
-SECURE_BROWSER_XSS_FILTER = True
+# =========================
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
 
 SECURE_CONTENT_TYPE_NOSNIFF = True
-
 X_FRAME_OPTIONS = "DENY"
-
 SECURE_REFERRER_POLICY = "same-origin"
 
-# Solo para produccion
-SECURE_SSL_REDIRECT = True
-SECURE_HSTS_SECONDS = 31536000
-SECURE_HSTS_INCLUDE_SUBDOMAINS = True
-SECURE_HSTS_PRELOAD = True
+# Necesario cuando el servidor está detrás de un proxy / balanceador con HTTPS
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Activar en producción mediante variables de entorno
+SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT")
+SECURE_HSTS_SECONDS = int(os.getenv("SECURE_HSTS_SECONDS", 0))
+SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool("SECURE_HSTS_INCLUDE_SUBDOMAINS")
+SECURE_HSTS_PRELOAD = env_bool("SECURE_HSTS_PRELOAD")
 
 
 # =========================
-# EMAIL
+# EMAIL (Brevo)
 # =========================
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-
-EMAIL_HOST = os.getenv("EMAIL_HOST")
-EMAIL_PORT = int(os.getenv("EMAIL_PORT", 587))
-EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "True") == "True"
-EMAIL_TIMEOUT = 10
-
-EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER")
-EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD")
-
-DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL")
-
-RESEND_API_KEY = os.getenv("RESEND_API_KEY")
-
 BREVO_API_KEY = os.getenv("BREVO_API_KEY")
+DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL")
+EMAIL_SENDER_NAME = os.getenv("EMAIL_SENDER_NAME", "HelpDesk")
 
-AGENT_API_KEY = os.getenv("AGENT_API_KEY")
 
 # =========================
 # STATIC
@@ -253,13 +255,50 @@ AGENT_API_KEY = os.getenv("AGENT_API_KEY")
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
-# WhiteNoise
-STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+# STATICFILES_STORAGE fue eliminado en Django 5.1; se usa STORAGES
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedStaticFilesStorage",
+    },
+}
+
+
+# =========================
+# LOGGING
+# =========================
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "simple": {
+            "format": "[{asctime}] {levelname} {name}: {message}",
+            "style": "{",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "simple",
+        },
+    },
+    "root": {
+        "handlers": ["console"],
+        "level": os.getenv("LOG_LEVEL", "INFO"),
+    },
+}
+
 
 # =========================
 # GENERAL
 # =========================
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# Hash de contraseñas rápido solo al ejecutar las pruebas
+if len(sys.argv) > 1 and sys.argv[1] == "test":
+    PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'UTC'

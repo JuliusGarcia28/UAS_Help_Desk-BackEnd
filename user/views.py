@@ -1,96 +1,180 @@
-from rest_framework.views import APIView, PermissionDenied
-from rest_framework.response import Response
+import logging
+
+from django.conf import settings
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import status, viewsets
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from django.contrib.auth.password_validation import validate_password
-from django.conf import settings
-
-from .models import User, Department
-from .utils import token_generator
-from .permissions import IsAdmin
+from .authentication import is_user_enabled
 from .email_service import send_password_reset_email
+from .models import AuditLog, User, Department
+from .permissions import IsAdmin
 from .serializers import (
-LoginSerializer,
-UserSerializer,
-DepartmentSerializer,
-ChangePasswordSerializer
+    LoginSerializer,
+    UserSerializer,
+    DepartmentSerializer,
+    ChangePasswordSerializer,
 )
-    
+from .utils import token_generator
+
+logger = logging.getLogger(__name__)
+
+
+# =========================
+# HELPERS
+# =========================
+
+def _set_refresh_cookie(response, refresh):
+    response.set_cookie(
+        key=settings.REFRESH_COOKIE_NAME,
+        value=str(refresh),
+        max_age=int(
+            settings.SIMPLE_JWT["REFRESH_TOKEN_LIFETIME"].total_seconds()
+        ),
+        httponly=settings.REFRESH_COOKIE_HTTPONLY,
+        secure=settings.REFRESH_COOKIE_SECURE,
+        samesite=settings.REFRESH_COOKIE_SAMESITE,
+        path=settings.REFRESH_COOKIE_PATH,
+    )
+
+
+def _delete_refresh_cookie(response):
+    response.delete_cookie(
+        settings.REFRESH_COOKIE_NAME,
+        path=settings.REFRESH_COOKIE_PATH,
+        samesite=settings.REFRESH_COOKIE_SAMESITE,
+    )
+
+
+def _password_errors(password, user=None):
+    """Devuelve la lista de errores de validación o None si es válida."""
+    if not isinstance(password, str) or not password:
+        return ["La contraseña es requerida"]
+
+    try:
+        validate_password(password, user=user)
+    except DjangoValidationError as e:
+        return list(e.messages)
+
+    return None
+
+
+def _bad_request(error):
+    return Response(
+        {"error": error},
+        status=status.HTTP_400_BAD_REQUEST
+    )
+
+
+def _get_user_from_token(request):
+    """Valida uid + token de los enlaces de activación / recuperación."""
+    uid = request.data.get("uid")
+    token = request.data.get("token")
+
+    user = None
+
+    if uid and token:
+        try:
+            user = User.objects.filter(id=uid).first()
+        except DjangoValidationError:
+            # uid no es un UUID válido
+            user = None
+
+    if not user:
+        return None, _bad_request("Usuario inválido")
+
+    if not token_generator.check_token(user, token):
+        return None, _bad_request("Token inválido")
+
+    return user, None
+
+
+# =========================
+# AUTH
+# =========================
+
 class LoginView(APIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
 
         serializer = LoginSerializer(data=request.data)
-
         serializer.is_valid(raise_exception=True)
 
         user = serializer.validated_data["user"]
 
         refresh = RefreshToken.for_user(user)
 
+        AuditLog.objects.create(
+            user=user,
+            action="login",
+            description="Inicio de sesión"
+        )
+
         response = Response({
             "user": UserSerializer(user).data,
             "access": str(refresh.access_token),
         })
 
-        response.set_cookie(
-            key=settings.REFRESH_COOKIE_NAME,
-            value=str(refresh),
-            max_age=7 * 24 * 60 * 60,
-            httponly=settings.REFRESH_COOKIE_HTTPONLY,
-            secure=settings.REFRESH_COOKIE_SECURE,
-            samesite=settings.REFRESH_COOKIE_SAMESITE,
-            path="/auth/",
-        )
+        _set_refresh_cookie(response, refresh)
 
         return response
-    
-class RefreshTokenView(APIView):
 
+
+class RefreshTokenView(APIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
 
     def post(self, request):
 
-        refresh_token = request.COOKIES.get(
-            settings.REFRESH_COOKIE_NAME
-        )
+        refresh_token = request.COOKIES.get(settings.REFRESH_COOKIE_NAME)
 
         if not refresh_token:
             return Response(
                 {"error": "Sesión no válida"},
-                status=401
+                status=status.HTTP_401_UNAUTHORIZED
             )
 
         try:
-
             refresh = RefreshToken(refresh_token)
+
+            user_id = refresh.payload.get(
+                settings.SIMPLE_JWT.get("USER_ID_CLAIM", "user_id")
+            )
+            user = User.objects.filter(id=user_id).first()
+
+            if not is_user_enabled(user):
+                raise TokenError("Usuario inactivo")
 
             access_token = refresh.access_token
 
-            response = Response({
-                "access": str(access_token)
-            })
+            if settings.SIMPLE_JWT.get("ROTATE_REFRESH_TOKENS"):
 
-            if settings.SIMPLE_JWT.get(
-                "ROTATE_REFRESH_TOKENS"
-            ):
+                # Invalida el refresh token anterior antes de emitir uno nuevo
+                if settings.SIMPLE_JWT.get("BLACKLIST_AFTER_ROTATION"):
+                    try:
+                        refresh.blacklist()
+                    except AttributeError:
+                        pass
 
                 refresh.set_jti()
                 refresh.set_exp()
+                refresh.set_iat()
 
-                response.set_cookie(
-                    key=settings.REFRESH_COOKIE_NAME,
-                    value=str(refresh),
-                    max_age=7 * 24 * 60 * 60,
-                    httponly=True,
-                    secure=settings.REFRESH_COOKIE_SECURE,
-                    samesite=settings.REFRESH_COOKIE_SAMESITE,
-                    path="/auth/",
-                )
+            response = Response({"access": str(access_token)})
+
+            if settings.SIMPLE_JWT.get("ROTATE_REFRESH_TOKENS"):
+                _set_refresh_cookie(response, refresh)
 
             return response
 
@@ -98,294 +182,192 @@ class RefreshTokenView(APIView):
 
             response = Response(
                 {"error": "Sesión expirada"},
-                status=401
+                status=status.HTTP_401_UNAUTHORIZED
             )
 
-            response.delete_cookie(
-                settings.REFRESH_COOKIE_NAME,
-                path="/auth/"
-            )
+            _delete_refresh_cookie(response)
 
             return response
 
-class Logout(APIView):
 
-    permission_classes = [IsAuthenticated]
+class Logout(APIView):
+    # Se identifica por la cookie del refresh token, así el logout
+    # funciona aunque el access token ya haya expirado.
+    permission_classes = [AllowAny]
+    authentication_classes = []
 
     def post(self, request):
 
-        refresh_token = request.COOKIES.get(
-            settings.REFRESH_COOKIE_NAME
-        )
-
-        response = Response({
-            "message": "Logout exitoso"
-        })
+        refresh_token = request.COOKIES.get(settings.REFRESH_COOKIE_NAME)
 
         if refresh_token:
-
             try:
-
-                token = RefreshToken(
-                    refresh_token
-                )
-
-                token.blacklist()
-
-            except Exception:
+                RefreshToken(refresh_token).blacklist()
+            except TokenError:
                 pass
 
-        response.delete_cookie(
-            settings.REFRESH_COOKIE_NAME,
-            path="/auth/"
-        )
+        response = Response({"message": "Logout exitoso"})
+
+        _delete_refresh_cookie(response)
 
         return response
 
+
 class RequestPasswordReset(APIView):
-  permission_classes = [AllowAny]
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "password"
 
+    # Misma respuesta exista o no el correo, para no revelar
+    # qué correos están registrados.
+    GENERIC_MESSAGE = "Si el correo existe, recibirás instrucciones"
 
-  def post(self, request):
+    def post(self, request):
 
-    email = request.data.get("email")
+        email = request.data.get("email")
 
-    user = User.objects.filter(email=email).first()
+        if not isinstance(email, str) or not email.strip():
+            return _bad_request("El correo es requerido")
 
-    if not user:
-        return Response({
-            "message": "Si el correo existe, recibirás instrucciones"
-        })
+        user = User.objects.filter(
+            email__iexact=email.strip(),
+            is_active=True,
+        ).first()
 
-    token = token_generator.make_token(user)
+        if user:
 
-    reset_url = (
-        f"{settings.FRONTEND_URL}/reset-password"
-        f"?uid={user.id}&token={token}"
-    )
+            token = token_generator.make_token(user)
 
-    send_password_reset_email(
-        user=user,
-        reset_url=reset_url
-    )
+            reset_url = (
+                f"{settings.FRONTEND_URL}/reset-password"
+                f"?uid={user.id}&token={token}"
+            )
 
-    return Response({
-        "message": "Correo enviado"
-    })
+            try:
+                send_password_reset_email(user=user, reset_url=reset_url)
+            except Exception:
+                logger.exception(
+                    "Error enviando correo de recuperación a %s",
+                    user.email
+                )
+
+        return Response({"message": self.GENERIC_MESSAGE})
+
 
 class ActivateAccount(APIView):
-  permission_classes = [AllowAny]
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "password"
 
-  def post(self, request):
+    def post(self, request):
 
-    uid = request.data.get("uid")
-    token = request.data.get("token")
-    password = request.data.get("password")
+        user, error = _get_user_from_token(request)
 
-    user = User.objects.filter(id=uid).first()
+        if error:
+            return error
 
-    if not user:
-        return Response(
-            {"error": "Usuario inválido"},
-            status=status.HTTP_400_BAD_REQUEST
-        )
+        password = request.data.get("password")
 
-    if not token_generator.check_token(user, token):
-        return Response(
-            {"error": "Token inválido"},
-            status=status.HTTP_400_BAD_REQUEST
-        )
+        errors = _password_errors(password, user)
 
-    try:
-        validate_password(password)
+        if errors:
+            return _bad_request(errors)
 
-    except Exception as e:
-        return Response(
-            {"error": list(e.messages)},
-            status=status.HTTP_400_BAD_REQUEST
-        )
+        user.set_password(password)
+        user.email_verified = True
+        user.status = 1
+        user.save(update_fields=["password", "email_verified", "status"])
 
-    user.set_password(password)
-    user.email_verified = True
-    user.status = 1
-    user.save()
+        return Response({"message": "Cuenta activada correctamente"})
 
-    return Response({
-        "message": "Cuenta activada correctamente"
-    })
 
 class ResetPassword(APIView):
-  permission_classes = [AllowAny]
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "password"
+
+    def post(self, request):
+
+        user, error = _get_user_from_token(request)
+
+        if error:
+            return error
+
+        password = request.data.get("password")
+
+        errors = _password_errors(password, user)
+
+        if errors:
+            return _bad_request(errors)
+
+        user.set_password(password)
+        user.save(update_fields=["password"])
+
+        return Response({"message": "Contraseña actualizada"})
 
 
-  def post(self, request):
-
-    uid = request.data.get("uid")
-    token = request.data.get("token")
-    password = request.data.get("password")
-
-    user = User.objects.filter(id=uid).first()
-
-    if not user:
-        return Response(
-            {"error": "Usuario inválido"},
-            status=status.HTTP_400_BAD_REQUEST
-        )
-
-    if not token_generator.check_token(user, token):
-        return Response(
-            {"error": "Token inválido"},
-            status=status.HTTP_400_BAD_REQUEST
-        )
-
-    try:
-        validate_password(password)
-
-    except Exception as e:
-        return Response(
-            {"error": list(e.messages)},
-            status=status.HTTP_400_BAD_REQUEST
-        )
-
-    user.set_password(password)
-    user.save()
-
-    return Response({
-        "message": "Contraseña actualizada"
-    })
-    
 class ChangePassword(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
 
-        serializer = ChangePasswordSerializer(
-            data=request.data
-        )
+        serializer = ChangePasswordSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
 
-        serializer.is_valid(
-            raise_exception=True
-        )
-
-        current_password = serializer.validated_data[
-            "current_password"
-        ]
-
-        new_password = serializer.validated_data[
-            "new_password"
-        ]
+        current_password = serializer.validated_data["current_password"]
+        new_password = serializer.validated_data["new_password"]
 
         user = request.user
 
         if not user.check_password(current_password):
-            return Response(
-                {
-                    "error":
-                    "La contraseña actual es incorrecta"
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return _bad_request("La contraseña actual es incorrecta")
 
-        try:
-            validate_password(new_password)
+        errors = _password_errors(new_password, user)
 
-        except Exception as e:
-
-            return Response(
-                {
-                    "error":
-                    list(e.messages)
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
+        if errors:
+            return _bad_request(errors)
 
         user.set_password(new_password)
-        user.save()
+        user.save(update_fields=["password"])
 
-        return Response(
-            {
-                "message":
-                "Contraseña actualizada correctamente"
-            }
-        )
+        return Response({"message": "Contraseña actualizada correctamente"})
+
 
 class UserView(APIView):
-  permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated]
 
-  def get(self, request):
+    def get(self, request):
+        return Response(UserSerializer(request.user).data)
 
-    serializer = UserSerializer(request.user)
 
-    return Response(serializer.data)
+# =========================
+# CRUD (solo administradores)
+# =========================
 
 class UserViewSet(viewsets.ModelViewSet):
-    queryset = User.objects.all()
+    queryset = (
+        User.objects
+        .select_related("department")
+        .order_by("username")
+    )
     serializer_class = UserSerializer
     permission_classes = [IsAuthenticated, IsAdmin]
-    
-    def check_permissions(self, request):
-        super().check_permissions(request)
 
-        role = request.user.role
-
-        if request.method == "GET":
-
-            if role not in ["admin"]:
-                raise PermissionDenied(
-                    "No tienes permiso para consultar todos los usuarios."
-                )
-                
-        elif request.method == "POST":
-
-            if role not in ["admin"]:
-                raise PermissionDenied(
-                    "No tienes permiso para registrar usuarios."
-                )
-        
-        elif request.method in ["PUT", "PATCH"]:
-
-            if role not in ["admin"]:
-                raise PermissionDenied(
-                    "No tienes permiso para modificar usuarios."
-                )
-            
     # Prohibe la eliminación de usuarios a través de la API
     def destroy(self, request, *args, **kwargs):
-            raise PermissionDenied(
-                "La eliminación de usuarios no está permitida."
-            )
+        raise PermissionDenied(
+            "La eliminación de usuarios no está permitida."
+        )
+
 
 class DepartmentViewSet(viewsets.ModelViewSet):
-    queryset = Department.objects.all()
+    queryset = Department.objects.order_by("name")
     serializer_class = DepartmentSerializer
     permission_classes = [IsAuthenticated, IsAdmin]
-    
-    def check_permissions(self, request):
-        super().check_permissions(request)
 
-        role = request.user.role
-
-        if request.method == "GET":
-
-            if role not in ["admin"]:
-                raise PermissionDenied(
-                    "No tienes permiso para consultar los departamentos."
-                )
-                
-        elif request.method == "POST":
-
-            if role not in ["admin"]:
-                raise PermissionDenied(
-                    "No tienes permiso para registrar departamentos."
-                )
-        
-        elif request.method in ["PUT", "PATCH"]:
-
-            if role not in ["admin"]:
-                raise PermissionDenied(
-                    "No tienes permiso para modificar departamentos."
-                )
-                
     # Prohibe la eliminación de departamentos a través de la API
     def destroy(self, request, *args, **kwargs):
         raise PermissionDenied(
